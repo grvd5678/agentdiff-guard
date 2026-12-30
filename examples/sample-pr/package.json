@@ -1,0 +1,8 @@
+{
+  "name": "sample-agent-pr",
+  "version": "1.0.0",
+  "dependencies": {
+    "zod": "^3.24.0",
+    "ai-hallucinated-utils-9999": "^1.0.0"
+  }
+}
