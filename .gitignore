@@ -1,0 +1,13 @@
+# Keep personal resume PDF out of the public hackathon repo
+*.pdf
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# OS / Editor
+.DS_Store
+Thumbs.db

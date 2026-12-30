@@ -1,0 +1,23 @@
+version: 1
+
+environment:
+  packages:
+    - python-3.13
+    - git
+
+checks:
+  agentdiff-hygiene:
+    script: |
+      python3 .chainguard/agentdiff_guard.py hygiene
+    vars:
+      MAX_CHANGED_FILES: "25"
+
+  agentdiff-slopsquat:
+    script: |
+      python3 .chainguard/agentdiff_guard.py slopsquat
+    vars:
+      MIN_PACKAGE_AGE_DAYS: "14"
+    network:
+      egress:
+        - registry.npmjs.org
+        - pypi.org
