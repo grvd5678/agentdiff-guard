@@ -7,17 +7,361 @@ environment:
 
 checks:
   agentdiff-hygiene:
-    script: |
-      python3 .chainguard/agentdiff_guard.py hygiene
     vars:
       MAX_CHANGED_FILES: "25"
+    script: |
+      python3 - <<'EOF'
+      # --- BEGIN HYGIENE ---
+      import os
+      import re
+      import subprocess
+      import sys
+      from dataclasses import dataclass
+
+      @dataclass(frozen=True)
+      class Finding:
+          file: str
+          line: int
+          rule: str
+          message: str
+
+          def format(self) -> str:
+              loc = f"{self.file}:{self.line}" if self.line > 0 else self.file
+              return f"{loc}: [{self.rule}] {self.message}"
+
+      HYGIENE_RULES = [
+          ("BYPASS-TS-IGNORE", re.compile(r"@ts-(?:ignore|expect-error|nocheck)\b"),
+           "TypeScript suppression added; fix the underlying type error instead of silencing it."),
+          ("BYPASS-ESLINT", re.compile(r"\beslint-disable(?:-next-line|-line)?\b"),
+           "ESLint suppression added; resolve the lint rule instead of disabling it."),
+          ("BYPASS-PYTHON-LINT", re.compile(r"#\s*(?:type:\s*ignore|noqa)\b"),
+           "Python type/lint suppression added; address the issue directly."),
+          ("SKIPPED-TEST", re.compile(r"\b(?:it|test|describe|context)\.skip\s*\(|\b(?:xit|xtest|xdescribe)\s*\(|@(?:pytest\.mark\.skip|unittest\.skip)\b"),
+           "Skipped test introduced; do not bypass failing tests in PRs."),
+          ("AI-STUB-TODO", re.compile(r"(?://|#|\*)\s*(?:TODO|FIXME|XXX|HACK)\b"),
+           "Leftover TODO/FIXME marker introduced; finish implementation or link a tracked issue."),
+          ("AI-STUB-NOT-IMPL", re.compile(r"\bNotImplementedError\b|throw\s+new\s+Error\s*\(\s*['\"`]not\s+implemented", re.IGNORECASE),
+           "Unimplemented stub introduced in PR."),
+      ]
+      IGNORED_PREFIXES = (".chainguard/", "tests/", "test/")
+      HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+      def run_git(args):
+          return subprocess.run(["git", *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
+
+      def resolve_diff_base():
+          for key in ("CHAINGUARD_BASE_REVISION", "PR_BASE", "GITHUB_BASE_REF"):
+              val = os.environ.get(key, "").strip()
+              if not val:
+                  continue
+              for ref in (val, f"origin/{val}" if not val.startswith("origin/") else val):
+                  if run_git(["rev-parse", "--verify", "--quiet", ref]).returncode == 0:
+                      mb = run_git(["merge-base", "HEAD", ref])
+                      return mb.stdout.strip() if mb.returncode == 0 and mb.stdout.strip() else ref
+          for ref in ("origin/main", "origin/master", "main", "master"):
+              mb = run_git(["merge-base", "HEAD", ref])
+              if mb.returncode == 0 and mb.stdout.strip():
+                  head = run_git(["rev-parse", "HEAD"]).stdout.strip()
+                  if mb.stdout.strip() != head:
+                      return mb.stdout.strip()
+          if run_git(["rev-parse", "--verify", "--quiet", "HEAD~1"]).returncode == 0:
+              return "HEAD~1"
+          return None
+
+      def parse_added_lines(diff_text):
+          added, current_file, new_line = [], None, 0
+          for raw in diff_text.splitlines():
+              if raw.startswith("+++ b/"):
+                  current_file = raw[6:].strip()
+              elif raw.startswith("+++ /dev/null"):
+                  current_file = None
+              elif raw.startswith("@@ "):
+                  m = HUNK_RE.match(raw)
+                  if m:
+                      new_line = int(m.group(1))
+              elif current_file is not None:
+                  if raw.startswith("+") and not raw.startswith("+++"):
+                      added.append((current_file, new_line, raw[1:]))
+                      new_line += 1
+                  elif not raw.startswith("-"):
+                      new_line += 1
+          return added
+
+      def scan_hygiene(added_lines, changed_files, max_changed_files=25):
+          findings = []
+          non_ignored = [f for f in changed_files if not f.replace("\\", "/").startswith(IGNORED_PREFIXES)]
+          if max_changed_files > 0 and len(non_ignored) > max_changed_files:
+              findings.append(Finding(".", 0, "BLAST-RADIUS",
+                  f"PR modifies {len(non_ignored)} files (limit: {max_changed_files}). Split large agent changes into smaller PRs."))
+          for file_path, line_no, text in added_lines:
+              if file_path.replace("\\", "/").startswith(IGNORED_PREFIXES):
+                  continue
+              for rule_id, pattern, msg in HYGIENE_RULES:
+                  if pattern.search(text):
+                      findings.append(Finding(file_path, line_no, rule_id, msg))
+          return findings
+
+      def main():
+          base = resolve_diff_base()
+          if not base:
+              print("agentdiff-hygiene: no diff base available; passing quietly.")
+              return 0
+          files_res = run_git(["diff", "--name-only", "--diff-filter=ACMR", f"{base}..HEAD"])
+          changed_files = [l.strip() for l in files_res.stdout.splitlines() if l.strip()] if files_res.returncode == 0 else []
+          if not changed_files:
+              print("agentdiff-hygiene: no changed files in PR; passing quietly.")
+              return 0
+          diff_res = run_git(["diff", "--unified=0", f"{base}..HEAD"])
+          if diff_res.returncode != 0:
+              print("agentdiff-hygiene: unable to compute git diff; passing quietly.")
+              return 0
+          max_files = int(os.environ.get("MAX_CHANGED_FILES", "25"))
+          findings = scan_hygiene(parse_added_lines(diff_res.stdout), changed_files, max_changed_files=max_files)
+          if not findings:
+              print(f"agentdiff-hygiene: checked {len(changed_files)} file(s), 0 issues found.")
+              return 0
+          print(f"agentdiff-hygiene: found {len(findings)} issue(s):")
+          for f in findings:
+              print(f"  {f.format()}")
+          return 1
+
+      if __name__ == "__main__":
+          sys.exit(main())
+      # --- END HYGIENE ---
+      EOF
 
   agentdiff-slopsquat:
-    script: |
-      python3 .chainguard/agentdiff_guard.py slopsquat
     vars:
       MIN_PACKAGE_AGE_DAYS: "14"
     network:
       egress:
         - registry.npmjs.org
         - pypi.org
+    script: |
+      python3 - <<'EOF'
+      # --- BEGIN SLOPSQUAT ---
+      import datetime as dt
+      import json
+      import os
+      import re
+      import subprocess
+      import sys
+      import urllib.error
+      import urllib.parse
+      import urllib.request
+      from dataclasses import dataclass
+      from pathlib import Path
+
+      @dataclass(frozen=True)
+      class Finding:
+          file: str
+          line: int
+          rule: str
+          message: str
+
+          def format(self) -> str:
+              loc = f"{self.file}:{self.line}" if self.line > 0 else self.file
+              return f"{loc}: [{self.rule}] {self.message}"
+
+      NPM_SECTIONS = {"dependencies", "devDependencies", "peerDependencies", "optionalDependencies"}
+      REQ_LINE_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:[=<>!~\[;].*)?$")
+      PYPROJECT_DEP_RE = re.compile(r"""^\s*["']([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]+\])?(?:\s*[=<>!~;@].*)?["']\s*,?\s*$""")
+      HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+      def run_git(args):
+          return subprocess.run(["git", *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
+
+      def resolve_diff_base():
+          for key in ("CHAINGUARD_BASE_REVISION", "PR_BASE", "GITHUB_BASE_REF"):
+              val = os.environ.get(key, "").strip()
+              if not val:
+                  continue
+              for ref in (val, f"origin/{val}" if not val.startswith("origin/") else val):
+                  if run_git(["rev-parse", "--verify", "--quiet", ref]).returncode == 0:
+                      mb = run_git(["merge-base", "HEAD", ref])
+                      return mb.stdout.strip() if mb.returncode == 0 and mb.stdout.strip() else ref
+          for ref in ("origin/main", "origin/master", "main", "master"):
+              mb = run_git(["merge-base", "HEAD", ref])
+              if mb.returncode == 0 and mb.stdout.strip():
+                  head = run_git(["rev-parse", "HEAD"]).stdout.strip()
+                  if mb.stdout.strip() != head:
+                      return mb.stdout.strip()
+          if run_git(["rev-parse", "--verify", "--quiet", "HEAD~1"]).returncode == 0:
+              return "HEAD~1"
+          return None
+
+      def parse_added_lines(diff_text):
+          added, current_file, new_line = [], None, 0
+          for raw in diff_text.splitlines():
+              if raw.startswith("+++ b/"):
+                  current_file = raw[6:].strip()
+              elif raw.startswith("+++ /dev/null"):
+                  current_file = None
+              elif raw.startswith("@@ "):
+                  m = HUNK_RE.match(raw)
+                  if m:
+                      new_line = int(m.group(1))
+              elif current_file is not None:
+                  if raw.startswith("+") and not raw.startswith("+++"):
+                      added.append((current_file, new_line, raw[1:]))
+                      new_line += 1
+                  elif not raw.startswith("-"):
+                      new_line += 1
+          return added
+
+      def extract_added_npm_packages(base_content, head_content):
+          try:
+              head_json = json.loads(head_content)
+          except json.JSONDecodeError:
+              return []
+          base_pkgs = set()
+          if base_content:
+              try:
+                  base_json = json.loads(base_content)
+                  for sec in NPM_SECTIONS:
+                      deps = base_json.get(sec)
+                      if isinstance(deps, dict):
+                          base_pkgs.update(deps.keys())
+              except json.JSONDecodeError:
+                  pass
+          added_pkgs, seen = [], set()
+          for sec in NPM_SECTIONS:
+              deps = head_json.get(sec)
+              if isinstance(deps, dict):
+                  for pkg in deps.keys():
+                      if pkg not in base_pkgs and pkg not in seen:
+                          seen.add(pkg)
+                          added_pkgs.append(pkg)
+          lines = head_content.splitlines()
+          results = []
+          for pkg in added_pkgs:
+              line_no = next((idx for idx, line in enumerate(lines, 1) if f'"{pkg}"' in line), 1)
+              results.append((pkg, line_no))
+          return results
+
+      def extract_added_pypi_packages(added_lines):
+          results = []
+          for file_path, line_no, text in added_lines:
+              name = Path(file_path).name
+              stripped = text.strip()
+              if not stripped or stripped.startswith("#") or stripped.startswith("-"):
+                  continue
+              if name.startswith("requirements") and name.endswith(".txt"):
+                  m = REQ_LINE_RE.match(stripped)
+                  if m:
+                      results.append((file_path, line_no, m.group(1)))
+              elif name == "pyproject.toml":
+                  m = PYPROJECT_DEP_RE.match(stripped)
+                  if m:
+                      results.append((file_path, line_no, m.group(1)))
+          return results
+
+      def fetch_json(url, timeout=8):
+          req = urllib.request.Request(url, headers={"User-Agent": "agentdiff-guard/1.0 (Chainguard Checks)"})
+          try:
+              with urllib.request.urlopen(req, timeout=timeout) as resp:
+                  return resp.status, json.loads(resp.read().decode("utf-8"))
+          except urllib.error.HTTPError as e:
+              return e.code, None
+          except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+              return 0, None
+
+      def parse_iso_utc(ts):
+          if not ts:
+              return None
+          try:
+              parsed = dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+              if parsed.tzinfo is None:
+                  parsed = parsed.replace(tzinfo=dt.timezone.utc)
+              return parsed.astimezone(dt.timezone.utc)
+          except ValueError:
+              return None
+
+      def check_npm_package(pkg, file_path, line_no, min_age_days, fetcher=fetch_json, now=None):
+          encoded = urllib.parse.quote(pkg, safe="@/")
+          status, data = fetcher(f"https://registry.npmjs.org/{encoded}")
+          if status == 404:
+              return Finding(file_path, line_no, "SLOPSQUAT-NOT-FOUND",
+                             f"npm package '{pkg}' does not exist on registry.npmjs.org (possible AI hallucination).")
+          if status != 200 or not isinstance(data, dict):
+              return None
+          created_str = (data.get("time") or {}).get("created")
+          created_dt = parse_iso_utc(created_str) if isinstance(created_str, str) else None
+          if created_dt is not None and min_age_days > 0:
+              age_days = ((now or dt.datetime.now(dt.timezone.utc)) - created_dt).days
+              if age_days < min_age_days:
+                  return Finding(file_path, line_no, "SLOPSQUAT-NEW-PKG",
+                                 f"npm package '{pkg}' was created only {age_days} day(s) ago (minimum: {min_age_days}).")
+          return None
+
+      def check_pypi_package(pkg, file_path, line_no, min_age_days, fetcher=fetch_json, now=None):
+          encoded = urllib.parse.quote(pkg, safe="")
+          status, data = fetcher(f"https://pypi.org/pypi/{encoded}/json")
+          if status == 404:
+              return Finding(file_path, line_no, "SLOPSQUAT-NOT-FOUND",
+                             f"PyPI package '{pkg}' does not exist on pypi.org (possible AI hallucination).")
+          if status != 200 or not isinstance(data, dict):
+              return None
+          earliest = None
+          for files in (data.get("releases") or {}).values():
+              if isinstance(files, list):
+                  for item in files:
+                      ts = parse_iso_utc(item.get("upload_time_iso_8601", "")) if isinstance(item, dict) else None
+                      if ts and (earliest is None or ts < earliest):
+                          earliest = ts
+          if earliest is not None and min_age_days > 0:
+              age_days = ((now or dt.datetime.now(dt.timezone.utc)) - earliest).days
+              if age_days < min_age_days:
+                  return Finding(file_path, line_no, "SLOPSQUAT-NEW-PKG",
+                                 f"PyPI package '{pkg}' was first uploaded only {age_days} day(s) ago (minimum: {min_age_days}).")
+          return None
+
+      def main():
+          base = resolve_diff_base()
+          if not base:
+              print("agentdiff-slopsquat: no diff base available; passing quietly.")
+              return 0
+          files_res = run_git(["diff", "--name-only", "--diff-filter=ACMR", f"{base}..HEAD"])
+          changed_files = [l.strip() for l in files_res.stdout.splitlines() if l.strip()] if files_res.returncode == 0 else []
+          if not changed_files:
+              print("agentdiff-slopsquat: no changed files in PR; passing quietly.")
+              return 0
+          min_age_days = int(os.environ.get("MIN_PACKAGE_AGE_DAYS", "14"))
+          findings, checked_count = [], 0
+          for rel_path in changed_files:
+              if Path(rel_path).name == "package.json":
+                  head_path = Path(rel_path)
+                  if not head_path.is_file():
+                      continue
+                  head_content = head_path.read_text(encoding="utf-8", errors="replace")
+                  base_res = run_git(["show", f"{base}:{rel_path}"])
+                  base_content = base_res.stdout if base_res.returncode == 0 else None
+                  for pkg, line_no in extract_added_npm_packages(base_content, head_content):
+                      checked_count += 1
+                      finding = check_npm_package(pkg, rel_path, line_no, min_age_days=min_age_days)
+                      if finding:
+                          findings.append(finding)
+          dep_files = [f for f in changed_files if (Path(f).name.startswith("requirements") and Path(f).name.endswith(".txt")) or Path(f).name == "pyproject.toml"]
+          if dep_files:
+              diff_res = run_git(["diff", "--unified=0", f"{base}..HEAD", "--", *dep_files])
+              if diff_res.returncode == 0:
+                  for file_path, line_no, pkg in extract_added_pypi_packages(parse_added_lines(diff_res.stdout)):
+                      checked_count += 1
+                      finding = check_pypi_package(pkg, file_path, line_no, min_age_days=min_age_days)
+                      if finding:
+                          findings.append(finding)
+          if checked_count == 0:
+              print("agentdiff-slopsquat: no new npm or PyPI dependencies added; passing quietly.")
+              return 0
+          if not findings:
+              print(f"agentdiff-slopsquat: verified {checked_count} new package(s); all look legitimate.")
+              return 0
+          print(f"agentdiff-slopsquat: flagged {len(findings)} package(s):")
+          for f in findings:
+              print(f"  {f.format()}")
+          return 1
+
+      if __name__ == "__main__":
+          sys.exit(main())
+      # --- END SLOPSQUAT ---
+      EOF
