@@ -19,6 +19,8 @@ Built for **Checkmate: The Chainguard Checks Hackathon** (**Track 02 / The Rook 
    - Inspects newly added packages in `package.json`, `requirements*.txt`, and `pyproject.toml`.
    - **Blocks hallucinated / non-existent packages (404)** before an attacker can slopsquat them.
    - **Flags brand-new packages** younger than `MIN_PACKAGE_AGE_DAYS` (default: `14` days).
+   - **Detects typosquatting** (Levenshtein edit distance against popular npm & PyPI packages, e.g. `reqeusts` → `requests`).
+   - **Flags supply-chain risks** including newly added `preinstall`/`postinstall` lifecycle scripts in `package.json` and unencrypted `http://` dependency URLs.
    - **Passes quietly** if a PR does not add any npm or PyPI dependencies.
 
 ## Add to Any Repo in 30 Seconds

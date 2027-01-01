@@ -242,6 +242,89 @@ checks:
               results.append((pkg, line_no))
           return results
 
+      RISKY_NPM_SCRIPTS = {"preinstall", "install", "postinstall", "preuninstall", "postuninstall"}
+
+      POPULAR_NPM = {
+          "react", "react-dom", "next", "typescript", "express", "axios", "lodash", "zod",
+          "chalk", "commander", "dotenv", "eslint", "prettier", "vitest", "jest", "webpack",
+          "vite", "tailwindcss", "prisma", "drizzle-orm", "mongoose", "redis", "socket.io",
+          "jsonwebtoken", "bcrypt", "cors", "helmet", "uuid", "dayjs", "date-fns", "rxjs",
+      }
+
+      POPULAR_PYPI = {
+          "requests", "fastapi", "uvicorn", "django", "flask", "pydantic", "sqlalchemy",
+          "numpy", "pandas", "scipy", "scikit-learn", "torch", "transformers", "openai",
+          "anthropic", "langchain", "pytest", "ruff", "mypy", "black", "httpx", "aiohttp",
+          "boto3", "celery", "redis", "pyyaml", "cryptography", "pillow", "click", "typer",
+      }
+
+      def edit_distance(a, b):
+          if len(a) < len(b):
+              a, b = b, a
+          prev = list(range(len(b) + 1))
+          for i, ca in enumerate(a, 1):
+              curr = [i]
+              for j, cb in enumerate(b, 1):
+                  curr.append(min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + (ca != cb)))
+              prev = curr
+          return prev[-1]
+
+      def check_typosquat(pkg, ecosystem, file_path, line_no):
+          norm = pkg.lower().strip()
+          popular = POPULAR_NPM if ecosystem == "npm" else POPULAR_PYPI
+          if norm in popular or "/" in norm:
+              return None
+          for target in popular:
+              max_dist = 2 if len(target) >= 7 else 1
+              if abs(len(norm) - len(target)) > max_dist:
+                  continue
+              dist = edit_distance(norm, target)
+              if 1 <= dist <= max_dist:
+                  return Finding(
+                      file_path, line_no, "SLOPSQUAT-TYPOSQUAT",
+                      f"Package '{pkg}' is {dist} edit(s) away from popular {ecosystem} package '{target}' (possible typosquatting)."
+                  )
+          return None
+
+      def scan_npm_supply_chain(base_content, head_content, file_path):
+          try:
+              head_json = json.loads(head_content)
+          except json.JSONDecodeError:
+              return []
+          base_json = {}
+          if base_content:
+              try:
+                  base_json = json.loads(base_content)
+              except json.JSONDecodeError:
+                  pass
+          lines = head_content.splitlines()
+          findings = []
+          base_scripts = base_json.get("scripts") if isinstance(base_json.get("scripts"), dict) else {}
+          head_scripts = head_json.get("scripts") if isinstance(head_json.get("scripts"), dict) else {}
+          for s_name, s_cmd in head_scripts.items():
+              if s_name in RISKY_NPM_SCRIPTS and base_scripts.get(s_name) != s_cmd:
+                  line_no = next((idx for idx, line in enumerate(lines, 1) if f'"{s_name}"' in line), 1)
+                  findings.append(Finding(
+                      file_path, line_no, "SUPPLY-CHAIN-SCRIPT",
+                      f"New/modified lifecycle script '{s_name}' in package.json; verify it does not execute malicious commands."
+                  ))
+          base_pkgs = set()
+          for sec in NPM_SECTIONS:
+              b_deps = base_json.get(sec)
+              if isinstance(b_deps, dict):
+                  base_pkgs.update(b_deps.keys())
+          for sec in NPM_SECTIONS:
+              h_deps = head_json.get(sec)
+              if isinstance(h_deps, dict):
+                  for pkg, spec in h_deps.items():
+                      if pkg not in base_pkgs and isinstance(spec, str) and "http://" in spec.lower():
+                          line_no = next((idx for idx, line in enumerate(lines, 1) if f'"{pkg}"' in line), 1)
+                          findings.append(Finding(
+                              file_path, line_no, "INSECURE-DEP-URL",
+                              f"Unencrypted 'http://' dependency URL for '{pkg}'; use HTTPS or a pinned registry package."
+                          ))
+          return findings
+
       def extract_added_pypi_packages(added_lines):
           results = []
           for file_path, line_no, text in added_lines:
@@ -339,21 +422,33 @@ checks:
                   head_content = head_path.read_text(encoding="utf-8", errors="replace")
                   base_res = run_git(["show", f"{base}:{rel_path}"])
                   base_content = base_res.stdout if base_res.returncode == 0 else None
+                  findings.extend(scan_npm_supply_chain(base_content, head_content, rel_path))
                   for pkg, line_no in extract_added_npm_packages(base_content, head_content):
                       checked_count += 1
                       finding = check_npm_package(pkg, rel_path, line_no, min_age_days=min_age_days)
+                      if not finding:
+                          finding = check_typosquat(pkg, "npm", rel_path, line_no)
                       if finding:
                           findings.append(finding)
           dep_files = [f for f in changed_files if (Path(f).name.startswith("requirements") and Path(f).name.endswith(".txt")) or Path(f).name == "pyproject.toml"]
           if dep_files:
               diff_res = run_git(["diff", "--unified=0", f"{base}..HEAD", "--", *dep_files])
               if diff_res.returncode == 0:
-                  for file_path, line_no, pkg in extract_added_pypi_packages(parse_added_lines(diff_res.stdout)):
+                  added_dep_lines = parse_added_lines(diff_res.stdout)
+                  for file_path, line_no, text in added_dep_lines:
+                      if "http://" in text.lower():
+                          findings.append(Finding(
+                              file_path, line_no, "INSECURE-DEP-URL",
+                              "Unencrypted 'http://' dependency URL added; use HTTPS or a pinned registry package."
+                          ))
+                  for file_path, line_no, pkg in extract_added_pypi_packages(added_dep_lines):
                       checked_count += 1
                       finding = check_pypi_package(pkg, file_path, line_no, min_age_days=min_age_days)
+                      if not finding:
+                          finding = check_typosquat(pkg, "pypi", file_path, line_no)
                       if finding:
                           findings.append(finding)
-          if checked_count == 0:
+          if checked_count == 0 and not findings:
               print("agentdiff-slopsquat: no new npm or PyPI dependencies added; passing quietly.")
               return 0
           if not findings:
