@@ -1,11 +1,27 @@
 import datetime as dt
-import sys
+import re
+import textwrap
+import types
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / ".chainguard"))
+CI_YAML_PATH = Path(__file__).resolve().parent.parent / ".chainguard" / "ci.yaml"
 
-import agentdiff_guard as guard  # noqa: E402
+
+def load_embedded_module(name: str, begin_marker: str, end_marker: str) -> types.ModuleType:
+    text = CI_YAML_PATH.read_text(encoding="utf-8")
+    pattern = re.compile(rf"{re.escape(begin_marker)}(.*?){re.escape(end_marker)}", re.DOTALL)
+    match = pattern.search(text)
+    if not match:
+        raise AssertionError(f"Could not find {begin_marker}..{end_marker} in {CI_YAML_PATH}")
+    code = textwrap.dedent(match.group(1))
+    mod = types.ModuleType(name)
+    exec(compile(code, str(CI_YAML_PATH), "exec"), mod.__dict__)
+    return mod
+
+
+hygiene_mod = load_embedded_module("agentdiff_hygiene", "# --- BEGIN HYGIENE ---", "# --- END HYGIENE ---")
+slopsquat_mod = load_embedded_module("agentdiff_slopsquat", "# --- BEGIN SLOPSQUAT ---", "# --- END SLOPSQUAT ---")
 
 
 class TestDiffParsingAndHygiene(unittest.TestCase):
@@ -19,7 +35,7 @@ class TestDiffParsingAndHygiene(unittest.TestCase):
             "+// @ts-ignore\n"
             "+const x = 1;\n"
         )
-        added = guard.parse_added_lines(diff)
+        added = hygiene_mod.parse_added_lines(diff)
         self.assertEqual(
             added,
             [
@@ -36,7 +52,7 @@ class TestDiffParsingAndHygiene(unittest.TestCase):
             ("backend/service.py", 42, "x = foo()  # type: ignore"),
             ("backend/service.py", 55, "raise NotImplementedError()"),
         ]
-        findings = guard.scan_hygiene(added, ["src/api.ts", "src/api.spec.ts", "backend/service.py"])
+        findings = hygiene_mod.scan_hygiene(added, ["src/api.ts", "src/api.spec.ts", "backend/service.py"])
         rules = {(f.file, f.line, f.rule) for f in findings}
         self.assertIn(("src/api.ts", 14, "BYPASS-TS-IGNORE"), rules)
         self.assertIn(("src/api.ts", 20, "BYPASS-ESLINT"), rules)
@@ -46,13 +62,13 @@ class TestDiffParsingAndHygiene(unittest.TestCase):
 
     def test_hygiene_flags_blast_radius(self) -> None:
         files = [f"src/file_{i}.ts" for i in range(30)]
-        findings = guard.scan_hygiene([], files, max_changed_files=25)
+        findings = hygiene_mod.scan_hygiene([], files, max_changed_files=25)
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0].rule, "BLAST-RADIUS")
 
     def test_hygiene_passes_quietly_on_clean_pr(self) -> None:
         added = [("src/clean.ts", 3, "export const sum = (a: number, b: number) => a + b;")]
-        findings = guard.scan_hygiene(added, ["src/clean.ts"], max_changed_files=25)
+        findings = hygiene_mod.scan_hygiene(added, ["src/clean.ts"], max_changed_files=25)
         self.assertEqual(findings, [])
 
 
@@ -60,7 +76,7 @@ class TestSlopsquattingChecks(unittest.TestCase):
     def test_extract_added_npm_packages_ignores_existing(self) -> None:
         base_pkg = '{"dependencies": {"react": "^19.0.0"}}'
         head_pkg = '{\n  "dependencies": {\n    "react": "^19.0.0",\n    "ai-hallucinated-pkg": "^1.0.0"\n  }\n}'
-        added = guard.extract_added_npm_packages(base_pkg, head_pkg)
+        added = slopsquat_mod.extract_added_npm_packages(base_pkg, head_pkg)
         self.assertEqual(added, [("ai-hallucinated-pkg", 4)])
 
     def test_extract_added_pypi_packages(self) -> None:
@@ -69,7 +85,7 @@ class TestSlopsquattingChecks(unittest.TestCase):
             ("requirements.txt", 4, "# comment"),
             ("pyproject.toml", 12, '  "nonexistent-ai-lib==0.1.0",'),
         ]
-        pkgs = guard.extract_added_pypi_packages(added_lines)
+        pkgs = slopsquat_mod.extract_added_pypi_packages(added_lines)
         self.assertEqual(
             pkgs,
             [
@@ -79,7 +95,7 @@ class TestSlopsquattingChecks(unittest.TestCase):
         )
 
     def test_npm_404_is_flagged_as_slopsquat(self) -> None:
-        finding = guard.check_npm_package(
+        finding = slopsquat_mod.check_npm_package(
             "totally-fake-ai-pkg",
             "package.json",
             4,
@@ -94,7 +110,7 @@ class TestSlopsquattingChecks(unittest.TestCase):
     def test_npm_brand_new_package_is_flagged(self) -> None:
         now = dt.datetime(2026, 12, 30, tzinfo=dt.timezone.utc)
         recent = (now - dt.timedelta(days=3)).isoformat()
-        finding = guard.check_npm_package(
+        finding = slopsquat_mod.check_npm_package(
             "brand-new-pkg",
             "package.json",
             7,
@@ -109,7 +125,7 @@ class TestSlopsquattingChecks(unittest.TestCase):
     def test_pypi_established_package_passes(self) -> None:
         now = dt.datetime(2026, 12, 30, tzinfo=dt.timezone.utc)
         old = (now - dt.timedelta(days=365)).isoformat()
-        finding = guard.check_pypi_package(
+        finding = slopsquat_mod.check_pypi_package(
             "fastapi",
             "requirements.txt",
             2,
