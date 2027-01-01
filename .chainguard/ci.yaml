@@ -225,10 +225,13 @@ checks:
               except json.JSONDecodeError:
                   pass
           added_pkgs, seen = [], set()
+          local_prefixes = ("workspace:", "file:", "link:", "git+", "http://", "https://")
           for sec in NPM_SECTIONS:
               deps = head_json.get(sec)
               if isinstance(deps, dict):
-                  for pkg in deps.keys():
+                  for pkg, spec in deps.items():
+                      if isinstance(spec, str) and spec.strip().startswith(local_prefixes):
+                          continue
                       if pkg not in base_pkgs and pkg not in seen:
                           seen.add(pkg)
                           added_pkgs.append(pkg)

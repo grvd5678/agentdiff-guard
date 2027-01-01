@@ -75,7 +75,7 @@ class TestDiffParsingAndHygiene(unittest.TestCase):
 class TestSlopsquattingChecks(unittest.TestCase):
     def test_extract_added_npm_packages_ignores_existing(self) -> None:
         base_pkg = '{"dependencies": {"react": "^19.0.0"}}'
-        head_pkg = '{\n  "dependencies": {\n    "react": "^19.0.0",\n    "ai-hallucinated-pkg": "^1.0.0"\n  }\n}'
+        head_pkg = '{\n  "dependencies": {\n    "react": "^19.0.0",\n    "ai-hallucinated-pkg": "^1.0.0",\n    "@internal/ui": "workspace:*"\n  }\n}'
         added = slopsquat_mod.extract_added_npm_packages(base_pkg, head_pkg)
         self.assertEqual(added, [("ai-hallucinated-pkg", 4)])
 

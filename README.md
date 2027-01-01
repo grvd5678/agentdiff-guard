@@ -52,6 +52,12 @@ Validate the Chainguard Checks config:
 chainctl checks validate .
 ```
 
+## Best Save PR
+
+- **PR #1:** https://github.com/grvd5678/agentdiff-guard/pull/1
+  - **Caught (`27a3277`):** `agentdiff-hygiene` flagged `examples/sample-pr/index.ts:2` (`BYPASS-TS-IGNORE`) & `:6` (`AI-STUB-TODO`), and `agentdiff-slopsquat` flagged `examples/sample-pr/package.json:6` (`SLOPSQUAT-NOT-FOUND` for `ai-hallucinated-utils-9999`).
+  - **Fixed (`cd452d8`):** Replaced `@ts-ignore` + `TODO` with proper TypeScript validation and removed the hallucinated dependency — both Chainguard Checks passed in 7s.
+
 ## License
 
 MIT License — see [LICENSE](LICENSE).
